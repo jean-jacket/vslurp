@@ -22,7 +22,6 @@ import (
 	"os/exec"
 	"os/signal"
 	"path"
-	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -65,7 +64,7 @@ func runWatch(args []string) int {
 	fs := flag.NewFlagSet("watch", flag.ContinueOnError)
 	fs.IntVar(&o.conns, "j", 4, "number of parallel connections")
 	fs.StringVar(&o.ua, "user-agent", defaultUA, "User-Agent header to send")
-	fs.StringVar(&o.cacheDir, "cache-dir", filepath.Join(os.TempDir(), "vslurp"), "where the index is cached")
+	fs.StringVar(&o.cacheDir, "cache-dir", defaultCacheDir, "where the index is cached")
 	fs.BoolVar(&o.noMPV, "no-mpv", false, "don't start mpv; just print the local URL")
 	fs.IntVar(&o.memMB, "mem", 256, "memory buffer for video data, in MB")
 	fs.IntVar(&o.readaheadMB, "readahead", 64, "how far ahead of the player to download, in MB")

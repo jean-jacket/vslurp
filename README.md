@@ -71,7 +71,7 @@ web pages from reaching the server through DNS tricks.
 Only the index is cached on disk, so opening is fast after the first time. Video data
 is downloaded on demand into a fixed memory buffer (`-mem`, default 256 MB) with
 read-ahead (`-readahead`, default 64 MB) and is never saved. Parts already on disk
-from earlier cuts are reused.
+from an unfinished cut are reused.
 
 ## Flags
 
@@ -82,7 +82,7 @@ from earlier cuts are reused.
 | `-pad` | 2 | extra seconds fetched on each side of the range |
 | `-user-agent` | `vslurp/0.1 (ffmpeg-based MP4 cutter)` | User-Agent header |
 | `-stream` | off | write OUTPUT in playback order while downloading (see above) |
-| `-cache-dir` | `$TMPDIR/vslurp` | where partial downloads are kept |
+| `-cache-dir` | `/tmp/vslurp` | where partial downloads are kept |
 
 ## Requirements
 
@@ -95,8 +95,14 @@ from earlier cuts are reused.
 
 Each URL gets a folder under the cache dir holding a sparse copy of the remote file
 (only downloaded parts use disk space), a log of downloaded byte ranges, and the
-file's ETag. If the remote file changes, the cache for it is discarded. The OS clears
-the temp dir on restart.
+file's ETag. If the remote file changes, the cache for it is discarded.
+
+Downloaded video data is only kept until the cut succeeds, so an interrupted or
+failed run can resume. After a successful cut:
+
+- if the range runs to the end of the video (`START-`), the URL's folder is removed;
+- otherwise only the header and index are kept, so the next cut or `watch` of the
+  same video opens quickly.
 
 ## Build
 

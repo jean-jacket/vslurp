@@ -25,6 +25,11 @@ import (
 
 const defaultUA = "vslurp/0.1 (ffmpeg-based MP4 cutter)"
 
+// defaultCacheDir holds partial downloads. It is /tmp rather than os.TempDir():
+// on macOS that is a per-user folder under /var/folders that isn't cleared on
+// restart.
+const defaultCacheDir = "/tmp/vslurp"
+
 type options struct {
 	conns    int
 	partMB   int
@@ -65,7 +70,7 @@ func main() {
 	flag.IntVar(&o.conns, "j", 4, "number of parallel connections")
 	flag.IntVar(&o.partMB, "part-size", 8, "download part size in MB")
 	flag.StringVar(&o.ua, "user-agent", defaultUA, "User-Agent header to send")
-	flag.StringVar(&o.cacheDir, "cache-dir", filepath.Join(os.TempDir(), "vslurp"), "where partial downloads are kept")
+	flag.StringVar(&o.cacheDir, "cache-dir", defaultCacheDir, "where partial downloads are kept")
 	flag.Float64Var(&o.pad, "pad", 2, "extra seconds fetched on each side of the range")
 	flag.BoolVar(&o.stream, "stream", false, "write OUTPUT in playback order while downloading, so it can be\nwatched as it grows (mpv appending://OUTPUT); doesn't use ffmpeg")
 	flag.Usage = usage
@@ -115,7 +120,7 @@ func main() {
 	}
 
 	requested := rng
-	local, rng, err := slurp(ctx, o, input, rng)
+	src, rng, err := slurp(ctx, o, input, rng)
 	if err != nil {
 		if ctx.Err() != nil {
 			fmt.Fprintln(os.Stderr, "\nInterrupted. Run the same command again to resume.")
@@ -128,12 +133,18 @@ func main() {
 		}
 		os.Exit(1)
 	}
+	reachesEnd := rng.end < 0 || rng.end >= src.mov.duration()
 	if o.stream {
+		src.cleanUp(reachesEnd)
 		fmt.Fprintf(os.Stderr, "Done: %s\n", output)
 		return
 	}
 	stop() // let Ctrl-C reach ffmpeg normally
-	os.Exit(runFFmpeg(rng, local, output, true, cutComment(input, requested, rng)))
+	code := runFFmpeg(rng, src.dataPath, output, true, cutComment(input, requested, rng))
+	if code == 0 {
+		src.cleanUp(reachesEnd)
+	}
+	os.Exit(code)
 }
 
 // confirmOverwrite asks before replacing an existing regular file, like ffmpeg.
@@ -295,23 +306,24 @@ type meta struct {
 }
 
 // slurp makes sure the local sparse copy holds everything needed for the cut. It
-// returns its path and the range to cut, with the start moved onto a keyframe.
-func slurp(ctx context.Context, o options, url string, rng timeRange) (path string, snapped timeRange, err error) {
-	path, err = slurpInner(ctx, o, url, &rng)
-	return path, rng, err
+// returns the source, whose cache folder stays locked and whose store is closed,
+// and the range to cut, with the start moved onto a keyframe.
+func slurp(ctx context.Context, o options, url string, rng timeRange) (src *source, snapped timeRange, err error) {
+	src, err = slurpInner(ctx, o, url, &rng)
+	return src, rng, err
 }
 
-func slurpInner(ctx context.Context, o options, url string, rng *timeRange) (string, error) {
+func slurpInner(ctx context.Context, o options, url string, rng *timeRange) (*source, error) {
 	requested := *rng
 	src, err := openSource(ctx, o, url)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	defer src.st.close()
-	r, m, st, d, dataPath, mov := src.r, src.m, src.st, src.d, src.dataPath, src.mov
+	r, m, st, d, mov := src.r, src.m, src.st, src.d, src.mov
 	dur := mov.duration()
 	if rng.start >= dur {
-		return "", fatalError{fmt.Errorf("start time %s is past the end of the video (%s)", rng.startStr, fmtSeconds(dur))}
+		return nil, fatalError{fmt.Errorf("start time %s is past the end of the video (%s)", rng.startStr, fmtSeconds(dur))}
 	}
 
 	// A stream copy can only start on a keyframe. Starting anywhere else makes
@@ -329,21 +341,24 @@ func slurpInner(ctx context.Context, o options, url string, rng *timeRange) (str
 	}
 
 	if o.stream {
-		return dataPath, streamCut(ctx, d, st, mov, *rng, o.output, dur, r.length, cutComment(url, requested, *rng))
+		if err := streamCut(ctx, d, st, mov, *rng, o.output, dur, r.length, cutComment(url, requested, *rng)); err != nil {
+			return nil, err
+		}
+		return src, nil
 	}
 
 	// 2. The bytes for the requested time range.
 	lo, hi, err := mov.byteRange(rng.start, rng.end, o.pad)
 	if err != nil {
-		return "", fatalError{err}
+		return nil, fatalError{err}
 	}
 	lo = max(lo-(256<<10), m.MdatStart)
 	hi = min(hi+(256<<10), m.MdatEnd)
 	fmt.Fprintf(os.Stderr, "Video is %s long; the cut needs %s of %s.\n", fmtSeconds(dur), fmtBytes(hi-lo), fmtBytes(r.length))
 	if err := d.fetch(ctx, "video", []span{{lo, hi}}); err != nil {
-		return "", err
+		return nil, err
 	}
-	return dataPath, nil
+	return src, nil
 }
 
 // source is a remote MP4 with its local cache opened and its index loaded.
@@ -352,9 +367,75 @@ type source struct {
 	m        meta
 	st       *store
 	d        *downloader
+	dir      string
 	dataPath string
 	mov      *movie
 	lock     *os.File
+}
+
+// indexSpans are the bytes every run needs before it can parse the file: the
+// header plus a little of the start of mdat (ffmpeg may peek at it when opening
+// the file), and the index (moov).
+func (m meta) indexSpans() []span {
+	headEnd := min(m.MdatStart+(1<<20), m.MdatEnd)
+	return []span{{0, headEnd}, {m.MoovStart, m.MoovEnd}}
+}
+
+// cleanUp runs after a successful cut, with the store closed and the folder
+// still locked. A cut that reaches the end of the video removes the folder;
+// any other keeps only the index, so the next cut or watch of this video opens
+// quickly without video data piling up on disk.
+func (s *source) cleanUp(reachesEnd bool) {
+	var err error
+	if reachesEnd {
+		err = os.RemoveAll(s.dir)
+	} else {
+		err = s.keepIndexOnly()
+	}
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Warning: couldn't clean up the downloaded data in %s: %v\n", s.dir, err)
+	}
+}
+
+// keepIndexOnly replaces the data file with one holding just the index spans.
+func (s *source) keepIndexOnly() error {
+	idx := s.m.indexSpans()
+	f, err := os.Open(s.dataPath)
+	if err != nil {
+		return err
+	}
+	bufs := make([][]byte, len(idx))
+	for i, sp := range idx {
+		bufs[i] = make([]byte, sp.b-sp.a)
+		if _, err := f.ReadAt(bufs[i], sp.a); err != nil {
+			f.Close()
+			return err
+		}
+	}
+	f.Close()
+
+	// Remove the log first: if this stops partway, nothing is recorded as
+	// downloaded and the next run simply fetches the index again.
+	logPath := filepath.Join(s.dir, "have.log")
+	for _, p := range []string{logPath, s.dataPath} {
+		if err := os.Remove(p); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	}
+	st, err := openStore(s.dataPath, logPath, s.r.length)
+	if err != nil {
+		return err
+	}
+	defer st.close()
+	for i, sp := range idx {
+		if _, err := st.data.WriteAt(bufs[i], sp.a); err != nil {
+			return err
+		}
+		if err := st.markDone(sp); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // unlock lets other vslurp processes download this file.
@@ -419,10 +500,8 @@ func openSource(ctx context.Context, o options, url string) (*source, error) {
 	}
 	d := &downloader{r: r, st: st, conns: o.conns, partSize: int64(o.partMB) << 20}
 
-	// 1. The header and the index (moov). A little of the start of mdat is
-	//    included too, since ffmpeg may peek at it when opening the file.
-	headEnd := min(m.MdatStart+(1<<20), m.MdatEnd)
-	if err := d.fetch(ctx, "index", []span{{0, headEnd}, {m.MoovStart, m.MoovEnd}}); err != nil {
+	// 1. The header and the index (moov).
+	if err := d.fetch(ctx, "index", m.indexSpans()); err != nil {
 		st.close()
 		return nil, err
 	}
@@ -436,7 +515,7 @@ func openSource(ctx context.Context, o options, url string) (*source, error) {
 		st.close()
 		return nil, fatalError{err}
 	}
-	return &source{r: r, m: m, st: st, d: d, dataPath: dataPath, mov: mov, lock: lock}, nil
+	return &source{r: r, m: m, st: st, d: d, dir: dir, dataPath: dataPath, mov: mov, lock: lock}, nil
 }
 
 // layout walks the top-level boxes with tiny range requests to find mdat and moov.
